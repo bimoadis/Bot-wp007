@@ -111,12 +111,32 @@ const todayStr = () =>
 const nowHour = () =>
   Number(new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(new Date()));
 const addDays = (d, n) => new Date(Date.parse(d) + n * 86400000).toISOString().slice(0, 10);
-const dayNum = (start) => Math.floor((Date.parse(todayStr()) - Date.parse(start)) / 86400000) + 1;
+// Hari Minggu tidak dihitung sebagai hari kerja project
+const isSunday = (d) => new Date(Date.parse(d)).getUTCDay() === 0;
+// Tanggal kalender hari kerja ke-n sejak start (Minggu dilewati)
+const workDate = (start, n) => {
+  let d = start;
+  let count = 0;
+  for (;;) {
+    if (!isSunday(d) && ++count >= n) return d;
+    d = addDays(d, 1);
+  }
+};
+// Tanggal selesai default: n hari kerja, otomatis jadi lebih panjang kalau melewati Minggu
+const endFrom = (start, n = DEFAULT_DURATION_DAYS) => workDate(start, n);
+// Hari kerja ke-berapa untuk hari ini (Minggu tidak menambah hitungan)
+const dayNum = (start) => {
+  const today = todayStr();
+  if (today < start) return Math.floor((Date.parse(today) - Date.parse(start)) / 86400000) + 1;
+  let n = 0;
+  for (let d = start; d <= today; d = addDays(d, 1)) if (!isSunday(d)) n++;
+  return n;
+};
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(Date.parse(s));
 const who = (u) => (u?.username ? "@" + u.username : u?.first_name || "seseorang");
 const threadOf = (msg) => (msg?.is_topic_message ? msg.message_thread_id : 0);
 const doneMap = (p) => new Map(q.done.all(p.chat_id, p.thread_id).map((r) => [r.item, r]));
-const endOf = (p) => p.end_date || addDays(p.start_date, DEFAULT_DURATION_DAYS - 1);
+const endOf = (p) => p.end_date || endFrom(p.start_date);
 const person = (p, role) => (role === "head" ? p.head_dev : p.dev) || ROLE_NAME[role];
 // Ping update 5 jam hanya jalan setelah /project_running, dan berhenti saat semua beres / /project_stop / /arsip
 const isRunning = (p) => p.active && p.update_running && !p.finished_at;
@@ -277,7 +297,7 @@ function renderChecklist(p) {
   const day = dayNum(p.start_date);
   let s = "";
   for (let d = 1; d <= LAST_DAY; d++) {
-    s += `\n\n<b>HARI ${d}</b> · ${fmtDate(addDays(p.start_date, d - 1), false)}`;
+    s += `\n\n<b>HARI ${d}</b> · ${fmtDate(workDate(p.start_date, d), false)}`;
     for (const it of CHECKLIST.filter((i) => i.day === d)) s += "\n" + itemLine(p, it, done.get(it.key), day, d);
   }
   return s;
@@ -384,7 +404,7 @@ bot.command(["start", "help", "bantuan"], (ctx) =>
       `
 
 <b>Pengaturan</b>
-/mulai — daftarkan project (target ${DEFAULT_DURATION_DAYS} hari)
+/mulai — daftarkan project (target ${DEFAULT_DURATION_DAYS} hari kerja, Minggu tidak dihitung)
 /mulai 2026-11-13 2026-11-15 NAMA — dengan tanggal &amp; nama
 /head @user — tetapkan head dev
 /dev @user — tetapkan developer
@@ -413,7 +433,7 @@ bot.command("mulai", async (ctx) => {
   const args = ctx.match.trim().split(/\s+/).filter(Boolean);
   let start = todayStr();
   if (args[0] && isDate(args[0])) start = args.shift();
-  let end = addDays(start, DEFAULT_DURATION_DAYS - 1);
+  let end = endFrom(start);
   if (args[0] && isDate(args[0])) end = args.shift();
   if (end < start) return reply(ctx, warn("Tanggal tidak valid", "Tanggal selesai tidak boleh sebelum tanggal mulai."));
   const topicName = ctx.msg.reply_to_message?.forum_topic_created?.name;
@@ -459,7 +479,7 @@ bot.command("tanggal", async (ctx) => {
   if (!["mulai", "selesai"].includes(which) || !isDate(date || ""))
     return reply(ctx, warn("Format salah", "Gunakan <code>/tanggal mulai 2026-11-13</code> atau <code>/tanggal selesai 2026-11-16</code>."));
   if (which === "mulai") {
-    if (date > endOf(p)) q.setEnd.run(addDays(date, DEFAULT_DURATION_DAYS - 1), p.chat_id, p.thread_id);
+    if (date > endOf(p)) q.setEnd.run(endFrom(date), p.chat_id, p.thread_id);
     q.setStart.run(date, p.chat_id, p.thread_id);
   } else {
     if (date < p.start_date) return reply(ctx, warn("Tanggal tidak valid", "Tanggal selesai tidak boleh sebelum tanggal mulai."));
@@ -659,6 +679,7 @@ bot.catch((err) => console.error("Bot error:", err.error?.message || err));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function runReminders() {
+  if (isSunday(todayStr())) return; // hari Minggu: tidak menagih
   for (const p of q.active.all()) {
     const text = reminderText(p);
     if (!text) continue;
@@ -668,7 +689,7 @@ async function runReminders() {
 }
 
 async function runUpdatePings() {
-  if (inQuietHours()) return;
+  if (inQuietHours()) return; // ping update tetap jalan setiap hari, termasuk Minggu
   const now = Date.now();
   for (const p of q.active.all()) {
     if (!isRunning(p)) continue;
