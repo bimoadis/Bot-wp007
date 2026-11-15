@@ -193,6 +193,25 @@ function detect(msg) {
   return found;
 }
 
+// Laporan terformat: "- Web Project : https://...", "- Profile URL: https://x.com/...", "- Github : https://github.com/..."
+const REPORT_FIELDS = [
+  { re: /^(web ?project|website|web|situs)$/i, key: "1c", url: true },
+  { re: /^(profile ?url|akun ?x|x ?url|twitter)$/i, key: "1e", url: true },
+  { re: /^(github|repo|repository)$/i, key: "1b", url: true },
+];
+function parseReport(msg) {
+  const out = [];
+  for (const line of (msg.text || msg.caption || "").split("\n")) {
+    const m = line.match(/^\s*[-•*–]?\s*([^:：]{1,24}?)\s*[:：]\s*(.+?)\s*$/);
+    if (!m) continue;
+    const f = REPORT_FIELDS.find((x) => x.re.test(m[1].trim()));
+    if (!f) continue;
+    const u = m[2].match(/https?:\/\/\S+|(?:[\w-]+\.)+[a-z]{2,}\S*/i)?.[0];
+    if (u) out.push({ key: f.key, evidence: /^https?:\/\//i.test(u) ? u : "https://" + u });
+  }
+  return out;
+}
+
 function inQuietHours(h = nowHour()) {
   const m = QUIET_HOURS.match(/^(\d{1,2})-(\d{1,2})$/);
   if (!m) return false;
@@ -637,6 +656,26 @@ bot.on("message", async (ctx, next) => {
   if (!p || !p.active || p.finished_at) return next();
 
   const done = doneMap(p);
+
+  // Laporan terformat → langsung dicatat otomatis
+  const rep = parseReport(msg);
+  if (rep.length) {
+    const fresh = rep.filter((c, i) => !done.has(c.key) && rep.findIndex((x) => x.key === c.key) === i);
+    if (fresh.length) {
+      for (const c of fresh) markItem(p, c.key, who(ctx.from), c.evidence, msg.message_id);
+      const cur = q.get.get(p.chat_id, p.thread_id);
+      await send(
+        p.chat_id, p.thread_id,
+        header("✅", "LAPORAN DICATAT", `<b>${esc(p.name)}</b> · ${esc(who(ctx.from))}`) +
+          "\n" + fresh.map((c) => `${code(c.key)} ${esc(ITEM[c.key].label)}\n      <i><a href="${esc(c.evidence)}">${esc(c.evidence.replace(/^https?:\/\//, "").slice(0, 50))}</a></i>`).join("\n") +
+          `\n\n<b>Progres:</b> ${progressBar(doneMap(cur).size, CHECKLIST.length)}`,
+        { reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true } }
+      );
+      await checkFinished(cur);
+      return;
+    }
+  }
+
   const seen = new Set();
   const cands = detect(msg).filter((c) => !done.has(c.key) && !seen.has(c.key) && seen.add(c.key)).slice(0, 3);
   if (!cands.length) return next();
