@@ -90,3 +90,11 @@ Bukti disimpan berupa link dan tautan ke pesan aslinya. Ketik `/laporan` untuk m
 
 - **Tagihan checklist:** jam 09.00, 14.00, dan 20.00 WIB (`REMINDER_CRON`).
 - **Minta update progres:** baru jalan setelah `/project_running` diketik di topik. Sejak itu dev di-mention setiap 5 jam (`UPDATE_EVERY_HOURS`), dan berhenti otomatis saat semua item beres, saat `/project_stop`, atau saat `/arsip`. Isi `QUIET_HOURS=23-7` agar tidak ada ping di malam hari.
+
+## Simpan data di Supabase (opsional)
+
+1. Buat project di Supabase, lalu klik **Connect** dan salin connection string **Session pooler**. Ganti `[YOUR-PASSWORD]` dengan password database.
+2. Isi variable `DATABASE_URL` di Railway (dan di `.env` kalau dijalankan lokal). Jangan di-commit.
+3. Saat bot menyala, tabel dibuat otomatis. Data SQLite yang belum ada di Supabase dikirim ke sana, lalu gabungannya dimuat. Kalau baris yang sama ada di keduanya, versi Supabase yang dipakai.
+
+Jalankan hanya satu instance bot.

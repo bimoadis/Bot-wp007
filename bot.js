@@ -6,6 +6,8 @@ import Database from "better-sqlite3";
 import cron from "node-cron";
 import fs from "node:fs";
 import path from "node:path";
+import pg from "pg";
+import { createMirror } from "./sync.js";
 
 const TZ = process.env.TZ_NAME || "Asia/Jakarta";
 const REMINDER_CRON = process.env.REMINDER_CRON || "0 9,14,20 * * *";
@@ -39,7 +41,7 @@ const DB_PATH =
   process.env.DB_PATH ||
   (process.env.RAILWAY_VOLUME_MOUNT_PATH ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, "tagih.db") : "tagih.db");
 fs.mkdirSync(path.dirname(path.resolve(DB_PATH)), { recursive: true });
-if (process.env.RAILWAY_ENVIRONMENT && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DB_PATH)
+if (process.env.RAILWAY_ENVIRONMENT && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DB_PATH && !process.env.DATABASE_URL)
   console.warn("⚠️  Volume belum terpasang: data akan HILANG setiap redeploy. Pasang Volume di Railway (mount path /data).");
 const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
@@ -80,28 +82,44 @@ if (!doneCols.includes("msg_id")) db.exec("ALTER TABLE done ADD COLUMN msg_id IN
 // Bersihkan item lama yang sudah dihapus dari checklist
 db.prepare(`DELETE FROM done WHERE item NOT IN (${CHECKLIST.map(() => "?").join(",")})`).run(...CHECKLIST.map((i) => i.key));
 
+// Kalau DATABASE_URL (Supabase) diisi, data disalin ke sana dan dimuat lagi saat bot menyala
+let mirror = null;
+if (process.env.DATABASE_URL) {
+  pg.types.setTypeParser(20, Number); // BIGINT → number
+  const pool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: 2,
+    ssl: { rejectUnauthorized: false }, // sertifikat Supabase memakai CA sendiri
+  });
+  pool.on("error", (e) => console.error("Koneksi Supabase:", e.message));
+  mirror = await createMirror(db, (sql, values) => pool.query(sql, values));
+}
+const stmt = (sql) => (mirror ? mirror.wrap(sql) : db.prepare(sql));
+
 const q = {
-  get: db.prepare("SELECT * FROM projects WHERE chat_id=? AND thread_id=?"),
-  upsert: db.prepare(`INSERT INTO projects (chat_id, thread_id, name, start_date, end_date, head_dev, dev, active, finished_at, last_update_ping)
+  get: stmt("SELECT * FROM projects WHERE chat_id=? AND thread_id=?"),
+  upsert: stmt(`INSERT INTO projects (chat_id, thread_id, name, start_date, end_date, head_dev, dev, active, finished_at, last_update_ping)
     VALUES (@chat_id, @thread_id, @name, @start_date, @end_date, @head_dev, @dev, 1, NULL, @now)
     ON CONFLICT(chat_id, thread_id) DO UPDATE SET name=excluded.name, start_date=excluded.start_date,
       end_date=excluded.end_date, active=1, last_update_ping=excluded.last_update_ping,
       head_dev=CASE WHEN projects.head_dev='' THEN excluded.head_dev ELSE projects.head_dev END,
       dev=CASE WHEN projects.dev='' THEN excluded.dev ELSE projects.dev END`),
-  active: db.prepare("SELECT * FROM projects WHERE active=1"),
-  activeInChat: db.prepare("SELECT * FROM projects WHERE active=1 AND chat_id=? ORDER BY start_date"),
-  setHead: db.prepare("UPDATE projects SET head_dev=? WHERE chat_id=? AND thread_id=?"),
-  setDev: db.prepare("UPDATE projects SET dev=? WHERE chat_id=? AND thread_id=?"),
-  setStart: db.prepare("UPDATE projects SET start_date=? WHERE chat_id=? AND thread_id=?"),
-  setEnd: db.prepare("UPDATE projects SET end_date=? WHERE chat_id=? AND thread_id=?"),
-  archive: db.prepare("UPDATE projects SET active=0 WHERE chat_id=? AND thread_id=?"),
-  setFinished: db.prepare("UPDATE projects SET finished_at=? WHERE chat_id=? AND thread_id=?"),
-  setRunning: db.prepare("UPDATE projects SET update_running=?, last_update_ping=? WHERE chat_id=? AND thread_id=?"),
-  setPing: db.prepare("UPDATE projects SET last_update_ping=? WHERE chat_id=? AND thread_id=?"),
-  done: db.prepare("SELECT * FROM done WHERE chat_id=? AND thread_id=?"),
-  mark: db.prepare(`INSERT OR REPLACE INTO done (chat_id, thread_id, item, by_name, at, evidence, msg_id)
-    VALUES (?,?,?,?,?,?,?)`),
-  unmark: db.prepare("DELETE FROM done WHERE chat_id=? AND thread_id=? AND item=?"),
+  active: stmt("SELECT * FROM projects WHERE active=1"),
+  activeInChat: stmt("SELECT * FROM projects WHERE active=1 AND chat_id=? ORDER BY start_date"),
+  setHead: stmt("UPDATE projects SET head_dev=? WHERE chat_id=? AND thread_id=?"),
+  setDev: stmt("UPDATE projects SET dev=? WHERE chat_id=? AND thread_id=?"),
+  setStart: stmt("UPDATE projects SET start_date=? WHERE chat_id=? AND thread_id=?"),
+  setEnd: stmt("UPDATE projects SET end_date=? WHERE chat_id=? AND thread_id=?"),
+  archive: stmt("UPDATE projects SET active=0 WHERE chat_id=? AND thread_id=?"),
+  setFinished: stmt("UPDATE projects SET finished_at=? WHERE chat_id=? AND thread_id=?"),
+  setRunning: stmt("UPDATE projects SET update_running=?, last_update_ping=? WHERE chat_id=? AND thread_id=?"),
+  setPing: stmt("UPDATE projects SET last_update_ping=? WHERE chat_id=? AND thread_id=?"),
+  done: stmt("SELECT * FROM done WHERE chat_id=? AND thread_id=?"),
+  mark: stmt(`INSERT INTO done (chat_id, thread_id, item, by_name, at, evidence, msg_id)
+    VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT(chat_id, thread_id, item) DO UPDATE SET by_name=excluded.by_name, at=excluded.at,
+      evidence=excluded.evidence, msg_id=excluded.msg_id`),
+  unmark: stmt("DELETE FROM done WHERE chat_id=? AND thread_id=? AND item=?"),
 };
 
 // ---------- helpers ----------
@@ -769,6 +787,7 @@ async function shutdown(sig) {
   stopping = true;
   console.log(`${sig} diterima, menghentikan bot...`);
   try { await bot.stop(); } catch {}
+  if (mirror) await Promise.race([mirror.flush(), new Promise((r) => setTimeout(r, 8000))]);
   db.close();
   process.exit(0);
 }
